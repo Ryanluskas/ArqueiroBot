@@ -16,6 +16,8 @@ serviceAccount*.json
 # Gmail OAuth2 (NUNCA versionar)
 credentials.json
 token_gmail.json
+# Identidade local de licenca (CoreGuard)
+.inst_identity
 
 # Dados de clientes / pessoais
 *.csv

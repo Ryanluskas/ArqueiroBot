@@ -11,6 +11,7 @@ import threading
 import configparser
 import queue as _queue_mod
 from datetime import datetime
+from urllib.parse import urlsplit
 
 try:
     import winsound as _winsound
@@ -19,6 +20,7 @@ except ImportError:
     _WINSOUND = False
 
 import pandas as pd
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
 
 try:
@@ -202,7 +204,7 @@ def _aplicar_stealth(page):
 # ---------------------------------------------------------------------------
 # HELPERS
 # ---------------------------------------------------------------------------
-def _pausa(a=0.4, b=0.9):
+def _pausa(a=0.1, b=0.2):
     time.sleep(random.uniform(a, b))
 
 def _mover_mouse(page):
@@ -225,7 +227,7 @@ def _digitar(locator, texto: str):
     try:
         locator.click(force=True)
         locator.fill("", force=True)
-        locator.press_sequentially(texto, delay=50)
+        locator.press_sequentially(texto, delay=10)
         try:
             locator.evaluate("el => ['input','change','blur'].forEach(e => el.dispatchEvent(new Event(e, {bubbles:true})))")
         except: pass
@@ -362,6 +364,21 @@ def _achar_pagina_login(ctx):
         except Exception:
             pass
     return None
+
+
+def _erro_502_do_portal(resposta) -> bool:
+    if resposta.status != 502 or resposta.request.resource_type != "document":
+        return False
+    host = urlsplit(resposta.url).hostname
+    if host not in (
+        "www.parceirosantander.com.br", "parceirosantander.com.br", "login.santander.com.br",
+    ):
+        return False
+    try:
+        return resposta.frame.parent_frame is None
+    except PlaywrightError:
+        # A primeira resposta de um popup pode chegar antes de o frame existir.
+        return resposta.request.is_navigation_request()
 
 
 # ---------------------------------------------------------------------------
@@ -671,7 +688,7 @@ def _preencher_campo_login(pagina, seletores, valor: str, nome: str,
                 campo.click(force=True, timeout=3000)
                 campo.fill("")
                 if tecnica == "teclado":
-                    campo.type(escrever, delay=60)
+                    campo.type(escrever, delay=10)
                 else:
                     campo.fill(escrever)
             except Exception as e:
@@ -701,6 +718,8 @@ def tentar_login_automatico(page) -> bool:
         _clicar_acessar_portal(page)
 
         for _ in range(16):
+            if python_stop_event.is_set():
+                return False
             time.sleep(0.5)
             if _encontrar_pagina_formulario(ctx) is not None:
                 logger.info("Auto-login: SSO OK")
@@ -708,6 +727,9 @@ def tentar_login_automatico(page) -> bool:
                 return True
     except Exception as e:
         logger.warning(f"Auto-login SSO: {e}")
+
+    if python_stop_event.is_set():
+        return False
 
     # Fase 2: CPF + senha
     try:
@@ -717,6 +739,8 @@ def tentar_login_automatico(page) -> bool:
         try:
             lp.wait_for_selector('input', timeout=8000)
         except Exception:
+            return False
+        if python_stop_event.is_set():
             return False
         time.sleep(0.8)
 
@@ -1022,12 +1046,23 @@ def carregar_dados() -> pd.DataFrame:
     df.columns = [c.strip() for c in df.columns]
 
     rename = {}
+    ja_mapeados = set()
     for c in df.columns:
         lc = c.lower()
-        if "nome" in lc:                                    rename[c] = "Nome"
-        elif "cpf" in lc or "cnpj" in lc:                  rename[c] = "CPF"
-        elif lc == "ddd":                                   rename[c] = "DDD"
-        elif "celular" in lc or "fone" in lc or "tel" in lc: rename[c] = "Celular"
+        alvo = None
+        if "nome" in lc:
+            alvo = "Nome"
+        elif "cpf" in lc or "cnpj" in lc:
+            alvo = "CPF"
+        elif lc == "ddd":
+            alvo = "DDD"
+        elif "celular" in lc or "fone" in lc or "tel" in lc:
+            alvo = "Celular"
+            
+        if alvo and alvo not in ja_mapeados:
+            rename[c] = alvo
+            ja_mapeados.add(alvo)
+            
     df = df.rename(columns=rename)
     for col in ("Nome", "CPF", "DDD", "Celular"):
         if col not in df.columns:
@@ -1129,7 +1164,9 @@ def preencher_formulario(page, nome: str, cpf: str, ddd: str, celular: str) -> t
     aguardar_formulario(page)
     _pausa()
     _mover_mouse(page)
-    ddd_digits = "".join(ch for ch in ddd if ch.isdigit())[:2].zfill(2)
+    ddd_digits = "".join(ch for ch in ddd if ch.isdigit())[:2]
+    if len(ddd_digits) < 2 or ddd_digits == "00":
+        ddd_digits = "99"
     cel_digits = "".join(ch for ch in celular if ch.isdigit())
     telefone_raw = ddd_digits + cel_digits
 
@@ -1269,7 +1306,7 @@ def _preencher_dados_empregador(page):
                     if loc.count() > 0 and loc.is_editable():
                         loc.click(force=True)
                         loc.fill("")
-                        loc.type(valor, delay=random.randint(55, 90))
+                        loc.type(valor, delay=10)
                         loc.evaluate("el => ['input','change','blur'].forEach("
                                      "e => el.dispatchEvent(new Event(e,{bubbles:true})))")
                         _pausa(0.3, 0.6)
@@ -1327,7 +1364,7 @@ def _preencher_dados_empregador(page):
                         loc.press("Control+a"); loc.press("Delete")
                     except Exception:
                         pass
-                    loc.type(valor, delay=random.randint(70, 110))
+                    loc.type(valor, delay=10)
                     _pausa(0.2, 0.4)
                     # confere se entrou
                     try:
@@ -1397,7 +1434,7 @@ def _preencher_dados_empregador(page):
         time.sleep(0.2)
         loc.press("Control+a")
         loc.press("Delete")
-        loc.type(hoje, delay=50)
+        loc.type(hoje, delay=10)
         loc.press("Tab")
         time.sleep(0.3)
 
@@ -1460,10 +1497,27 @@ def _preencher_dados_empregador(page):
                 inp.focus();
                 const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
                 if (proto && proto.set) proto.set.call(inp, val); else inp.value = val;
-                ['input','change'].forEach(e => inp.dispatchEvent(new Event(e, {bubbles:true})));
-            }""", hoje)
+                ['input','change'].forEach(e => inp.dispatchEvent(new Event(e, {bubbles:true})));            }""", hoje)
         except Exception:
             pass
+
+    # --- Matricula Santander: prioriza preenchimento automatico do Santander ---
+    try:
+        for sel_mat in ['#input-registration', 'input[formcontrolname="registration"]', 'input[id="input-registration"]']:
+            loc_mat = page.locator(sel_mat)
+            if loc_mat.count() > 0:
+                el_mat = loc_mat.first
+                is_dis = el_mat.is_disabled() or page.evaluate(
+                    "el => el.disabled || (el.closest && el.closest('.dss-form-field--disabled') !== null)", el_mat
+                )
+                if not is_dis:
+                    val_atual = (el_mat.input_value() or "").strip()
+                    if val_atual:
+                        logger.info(f"  Matrícula já preenchida pelo Santander: '{val_atual}' — mantendo inalterada.")
+                        break
+                break
+    except Exception as e:
+        logger.debug(f"  erro ao tratar matricula em bot.py: {e}")
 
 
 def _parse_br_float(s: str) -> float:
@@ -2410,6 +2464,17 @@ def processar_clientes(page, df: pd.DataFrame) -> pd.DataFrame:
         if python_stop_event.is_set():
             break
 
+        # Verificação suave de licença CoreGuard
+        try:
+            from coreguard import CoreGuard
+            _cg = CoreGuard("arqueiro_bot", auto_background_refresh=False)
+            if not _cg.is_authorized():
+                _status_queue.put({"type": "log", "msg": "Parando lote: licença CoreGuard suspensa ou revogada."})
+                python_stop_event.set()
+                break
+        except Exception:
+            pass
+
         # Resume: pula só os já finalizados. "Erro"/"CPF Inválido" são reprocessados.
         ja_feito = str(df.at[idx, "Tem_Emprestimo"]).strip()
         if ja_feito in ("Sim", "Não"):
@@ -2459,7 +2524,7 @@ def processar_clientes(page, df: pd.DataFrame) -> pd.DataFrame:
             processados_no_burst = 0
             proximo_descanso = random.randint(BURST_MIN, BURST_MAX)
 
-        time.sleep(random.uniform(6.0, 10.0))   # throttle entre clientes (timing seguro original)
+        time.sleep(1.0)   # throttle entre clientes (timing seguro original)
 
         status    = "Erro"
         reducao   = 0.0
@@ -2582,7 +2647,7 @@ def processar_clientes(page, df: pd.DataFrame) -> pd.DataFrame:
             duracao = random.uniform(DESCANSO_MIN, DESCANSO_MAX)
             _status_queue.put({"type": "log", "msg": f"Micro-pausa {duracao:.0f}s"})
             logger.info(f"Micro-pausa {duracao:.0f}s")
-            time.sleep(duracao)
+            time.sleep(1.0)
             processados_no_burst = 0
             proximo_descanso = random.randint(BURST_MIN, BURST_MAX)
 
@@ -2606,7 +2671,7 @@ def main_gui():
         "type": "init_stats", "total": len(df), "feitos": feitos0,
         "sim": sim0, "nao": nao0, "erros": erros0,
     })
-    _status_queue.put({"type": "log", "msg": "Abrindo Brave..."})
+    _status_queue.put({"type": "log", "msg": f"Abrindo {os.path.basename(BRAVE_EXE)}..."})
 
     with sync_playwright() as pw:
         ctx = pw.chromium.launch_persistent_context(
@@ -2618,12 +2683,16 @@ def main_gui():
                   "--disable-blink-features=AutomationControlled"],
             viewport={"width": 1280, "height": 800},
             locale="pt-BR",
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/136.0.0.0 Safari/537.36 Brave/136"
-            ),
         )
+        portal_502 = False
+
+        def _observar_resposta(resposta):
+            nonlocal portal_502
+            if _erro_502_do_portal(resposta):
+                portal_502 = True
+                python_stop_event.set()
+
+        ctx.on("response", _observar_resposta)
         try:
             ctx.grant_permissions(["geolocation"],
                                    origin="https://www.parceirosantander.com.br")
@@ -2670,9 +2739,8 @@ def main_gui():
         except Exception:
             pass
 
-        _status_queue.put({"type": "aguardando_login"})
-
         if not python_stop_event.is_set():
+            _status_queue.put({"type": "aguardando_login"})
             tentar_login_automatico(page)
 
         while not python_stop_event.is_set():
@@ -2682,10 +2750,14 @@ def main_gui():
                 break
             time.sleep(2)
 
+        ctx.remove_listener("response", _observar_resposta)
+        if portal_502:
+            try:
+                ctx.close()
+            finally:
+                _status_queue.put({"type": "portal_502"})
+            return
         if python_stop_event.is_set():
-            # Mantém o Brave aberto mesmo ao parar
-            while not python_stop_event.wait(timeout=1):
-                pass
             return
 
         _status_queue.put({"type": "rodando"})
@@ -2734,7 +2806,7 @@ def main():
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         page.goto(URL_FORMULARIO)
 
-        print("Faça login no Brave e pressione ENTER quando estiver no formulário.")
+        print("Faça login no navegador e pressione ENTER quando estiver no formulário.")
         input()
 
         found = _encontrar_pagina_formulario(ctx)

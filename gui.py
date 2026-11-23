@@ -187,6 +187,18 @@ class BotGUI:
         self._gmail_ocupado = False
         self._gmail_thread  = None
 
+        # Inicialização do CoreGuard SDK
+        try:
+            from coreguard import CoreGuard
+            self.guard = CoreGuard(
+                product="arqueiro_bot",
+                server_url=os.getenv("COREGUARD_SERVER_URL", "http://127.0.0.1:8800"),
+                config_dir=_pasta_bot(),
+                auto_background_refresh=True
+            )
+        except Exception:
+            self.guard = None
+
         self._build()
         self._tick_dot()
         self._poll()
@@ -413,7 +425,7 @@ class BotGUI:
 
         pg_top = tk.Frame(body, bg=CD)
         pg_top.pack(fill="x")
-        tk.Label(pg_top, text="Processando clientes", bg=CD, fg=GRY,
+        tk.Label(pg_top, text="Progresso do lote", bg=CD, fg=GRY,
                  font=(FONT, 10, "bold")).pack(side="left")
         self.lbl_pct = tk.Label(pg_top, text="0 / 0  —  0%",
                                  bg=CD, fg=WHT,
@@ -899,6 +911,21 @@ class BotGUI:
             self._do_pause()
 
     def _do_start(self):
+        if hasattr(self, "guard") and self.guard:
+            if not self.guard.is_authorized():
+                from tkinter import simpledialog
+                chave = simpledialog.askstring("Licença CoreGuard", "Insira a Chave de Ativação do ArqueiroBot:", parent=self.root)
+                if chave:
+                    try:
+                        self.guard.activate(chave)
+                        messagebox.showinfo("CoreGuard", "Licença ativada com sucesso!")
+                    except Exception as exc:
+                        messagebox.showerror("CoreGuard", f"Falha na ativação: {exc}")
+                        return
+                else:
+                    messagebox.showwarning("CoreGuard", "Ativação necessária para iniciar o processamento.")
+                    return
+
         if self._bot_thread and self._bot_thread.is_alive():
             return
         bot.python_stop_event.clear()
@@ -913,6 +940,7 @@ class BotGUI:
         self._paused  = False
         self._upd_btns()
         self._set_status("Iniciando...", True)
+        self.lbl_cur.config(text="Carregando o progresso do lote...")
         self._ilog("Bot iniciado.")
 
     def _do_pause(self):
@@ -1055,7 +1083,16 @@ class BotGUI:
         # ── login ──────────────────────────────────────────────────────────
         elif t == "aguardando_login":
             self._set_status("Aguardando login", True)
-            self._log_client("⚠", "err", "Login manual necessário.", "", "info")
+            self.lbl_cur.config(text="Aguardando acesso ao portal...")
+            self._ilog("Aguardando acesso ao portal.")
+
+        elif t == "portal_502":
+            self._running = False
+            self._paused = False
+            self._upd_btns()
+            self._set_status("Portal indisponível (502)", False)
+            self.lbl_cur.config(text="Tente abrir o portal manualmente. Quando voltar, clique em Iniciar bot.")
+            self._log_client("⚠", "err", "O portal respondeu com HTTP 502. Lote interrompido.", "", "info")
 
         elif t == "otp_needed":
             self._set_status("Aguardando OTP", True)
@@ -1074,6 +1111,7 @@ class BotGUI:
 
         elif t == "rodando":
             self._set_status("Rodando", True)
+            self.lbl_cur.config(text="Aguardando a próxima consulta...")
 
         # ── progress ───────────────────────────────────────────────────────
         elif t == "progress":
@@ -1097,9 +1135,6 @@ class BotGUI:
             self.cc_err.config(text=str(erros))
             self._taxa(sim, nao)
             self._pb_set(feitos, total)
-            self.lbl_pct.config(
-                text=f"{feitos} / {total}  —  {int(feitos / max(total, 1) * 100)}%"
-            )
 
             if status == "Processando...":
                 self.lbl_cur.config(
@@ -1148,11 +1183,13 @@ class BotGUI:
             self._pb.tag_lower("track")
 
     def _pb_set(self, done: int, total: int):
+        fracao = min(done / total, 1.0) if total > 0 else 0.0
+        self.lbl_pct.config(text=f"{done} / {total}  —  {int(fracao * 100)}%")
         self._pb.update_idletasks()
         w, h = self._pb.winfo_width(), self._pb.winfo_height()
         self._pb.delete("fill")
-        if w > 10 and total > 0 and done > 0:
-            fw = max(h, int(w * min(done / total, 1.0)))
+        if w > 10 and fracao > 0:
+            fw = max(h, int(w * fracao))
             _round_rect(self._pb, 0, 0, fw, h, h / 2,
                         fill=R, outline="", tags="fill")
 
