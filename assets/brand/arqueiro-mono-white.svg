@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="ArqueiroBot (Monocromático Branco)">
+  <title>ArqueiroBot (Monocromático Branco)</title>
+  <path fill="#FFFFFF" fill-rule="evenodd" d="M 128 13 L 225 45 L 211 159 L 128 240 L 45 159 L 31 45 Z M 128 27 L 45 54 L 58 152 L 128 222 L 198 152 L 211 54 Z"/>
+  <path d="M 133.1 99.1 C 120.6 74.1 94.8 71.5 77.0 78.6 L 74.8 88.8 C 91.2 85.7 113.5 88.3 123.4 108.9 Z" fill="#FFFFFF"/>
+  <path d="M 150.9 116.9 C 175.9 129.4 178.5 155.2 171.4 173.0 L 161.2 175.2 C 164.3 158.8 161.7 136.5 141.1 126.6 Z" fill="#FFFFFF"/>
+  <polygon points="75.2,87.5 80.6,85.7 93.5,141.4 87.7,142.7" fill="#FFFFFF"/>
+  <polygon points="162.5,174.8 164.3,169.4 108.6,156.5 107.3,162.3" fill="#FFFFFF"/>
+  <polygon points="70.3,162.7 83.7,149.4 96.1,147.6 149.6,94.1 132.2,89.2 175.0,75.0 160.8,117.8 155.9,100.4 102.4,153.9 100.6,166.3 87.3,179.7 85.0,165.0" fill="#FFFFFF"/>
+</svg>

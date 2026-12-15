@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="ArqueiroBot — Símbolo">
+  <title>ArqueiroBot — Símbolo</title>
+  <defs>
+    <linearGradient id="arqRim" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="50%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#047857"/>
+    </linearGradient>
+    <linearGradient id="arqEmerald" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="55%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <linearGradient id="arqSilverBright" x1="15%" y1="5%" x2="85%" y2="95%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="48%" stop-color="#E4E4E7"/>
+      <stop offset="100%" stop-color="#A1A1AA"/>
+    </linearGradient>
+    <linearGradient id="arqSilverMid" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#D4D4D8"/>
+      <stop offset="100%" stop-color="#52525B"/>
+    </linearGradient>
+    <linearGradient id="arqSilverDark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#A1A1AA"/>
+      <stop offset="100%" stop-color="#3F3F46"/>
+    </linearGradient>
+  </defs>
+  <!-- Sculpted Platinum Recurve Bow (45 deg) -->
+  <path d="M 135.3 92.4 C 115.5 52.8 74.5 48.6 46.2 59.9 L 42.7 76.1 C 68.8 71.2 104.2 75.4 119.8 108.0 Z" fill="url(#arqSilverBright)"/>
+  <path d="M 163.6 120.7 C 203.2 140.5 207.4 181.5 196.1 209.8 L 179.9 213.3 C 184.8 187.2 180.6 151.8 148.0 136.2 Z" fill="url(#arqSilverMid)"/>
+  <!-- Flush Tension Bowstring Bars -->
+  <polygon points="43.4,74.0 51.9,71.2 72.4,159.6 63.2,161.7" fill="#A1A1AA"/>
+  <polygon points="182.0,212.6 184.8,204.1 96.4,183.6 94.3,192.8" fill="#71717A"/>
+  <!-- Unified Emerald Precision Arrow -->
+  <polygon points="35.6,193.5 56.8,172.3 76.6,169.5 161.5,84.6 133.9,76.8 201.8,54.2 58.9,197.1" fill="#34D399"/>
+  <polygon points="58.9,197.1 201.8,54.2 179.2,122.1 171.4,94.5 86.5,179.4 83.7,199.2 62.5,220.4" fill="#059669"/>
+</svg>

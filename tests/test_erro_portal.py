@@ -42,12 +42,9 @@ def test_erro_502_no_popup_antes_do_frame_existir():
 def test_painel_mostra_progresso_salvo_quando_o_portal_retorna_502():
     painel = BotGUI.__new__(BotGUI)
     painel._m = {
-        chave: Mock() for chave in ("Total", "Processados", "Com redução", "Sem redução", "Erros")
+        chave: Mock()
+        for chave in ("Total", "Processados", "Aguardando", "Com oportunidade", "Pendentes", "Erros")
     }
-    painel.cc_sim = Mock()
-    painel.cc_nao = Mock()
-    painel.cc_err = Mock()
-    painel.cc_taxa = Mock()
     painel.lbl_pct = Mock()
     painel.lbl_cur = Mock()
     painel._pb = Mock()
@@ -55,7 +52,6 @@ def test_painel_mostra_progresso_salvo_quando_o_portal_retorna_502():
     painel._pb.winfo_height.return_value = 8
     painel._set_status = Mock()
     painel._upd_btns = Mock()
-    painel._log_client = Mock()
     painel._ilog = Mock()
 
     painel._handle({"type": "init_stats", "total": 255, "feitos": 114, "sim": 58, "nao": 56})
@@ -66,4 +62,4 @@ def test_painel_mostra_progresso_salvo_quando_o_portal_retorna_502():
 
     painel._handle({"type": "aguardando_login"})
 
-    painel.lbl_cur.config.assert_called_with(text="Aguardando acesso ao portal...")
+    assert "aguardando acesso ao portal" in painel.lbl_cur.config.call_args.kwargs["text"].lower()

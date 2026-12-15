@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="ArqueiroBot">
+  <title>ArqueiroBot</title>
+  <defs>
+    <linearGradient id="arqRim" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="50%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#047857"/>
+    </linearGradient>
+    <linearGradient id="arqEmerald" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="55%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <linearGradient id="arqSilverBright" x1="15%" y1="5%" x2="85%" y2="95%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="48%" stop-color="#E4E4E7"/>
+      <stop offset="100%" stop-color="#A1A1AA"/>
+    </linearGradient>
+    <linearGradient id="arqSilverMid" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#D4D4D8"/>
+      <stop offset="100%" stop-color="#52525B"/>
+    </linearGradient>
+    <linearGradient id="arqSilverDark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#A1A1AA"/>
+      <stop offset="100%" stop-color="#3F3F46"/>
+    </linearGradient>
+  </defs>
+  <!-- Harmonized Pentagonal RavenBot Shield -->
+  <polygon points="128,18 220,48 206,156 128,234 50,156 36,48"
+           fill="#101014" stroke="url(#arqRim)" stroke-width="10" stroke-linejoin="miter"/>
+  <polygon points="128,31 207,57 195,150 128,219 61,150 49,57"
+           fill="none" stroke="#2A2A2F" stroke-width="2"/>
+  <!-- Clean Geometric Bow & Arrow Crest -->
+  <path d="M 133.1 99.1 C 120.6 74.1 94.8 71.5 77.0 78.6 L 74.8 88.8 C 91.2 85.7 113.5 88.3 123.4 108.9 Z" fill="url(#arqSilverBright)"/>
+  <path d="M 150.9 116.9 C 175.9 129.4 178.5 155.2 171.4 173.0 L 161.2 175.2 C 164.3 158.8 161.7 136.5 141.1 126.6 Z" fill="url(#arqSilverMid)"/>
+  <polygon points="75.2,87.5 80.6,85.7 93.5,141.4 87.7,142.7" fill="#A1A1AA"/>
+  <polygon points="162.5,174.8 164.3,169.4 108.6,156.5 107.3,162.3" fill="#71717A"/>
+  <polygon points="70.3,162.7 83.7,149.4 96.1,147.6 149.6,94.1 132.2,89.2 175.0,75.0 85.0,165.0" fill="#34D399"/>
+  <polygon points="85.0,165.0 175.0,75.0 160.8,117.8 155.9,100.4 102.4,153.9 100.6,166.3 87.3,179.7" fill="#059669"/>
+</svg>

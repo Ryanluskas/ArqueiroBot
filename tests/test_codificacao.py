@@ -30,7 +30,7 @@ MOJIBAKE = ("Ãa", "Ã¡", "Ã ", "Ã¢", "Ã£", "Ã§", "Ã©", "Ãª", "Ã­"
             "Ãµ", "Ãº", "Ã", "Ã", "Ã", "Ã", "Ã",
             "Ã", "Â ", "â")
 
-ARQUIVOS = ("bot.py", "gui.py", "gmail_otp.py", "otp_flow.py")
+ARQUIVOS = ("bot.py", "gui.py", "analise.py", "refinanciamento.py", "gmail_otp.py", "otp_flow.py")
 
 #: Texto que o portal mostra e que o bot procura. Um acento errado aqui é um
 #: `get_by_label` que nunca casa — e um formulário que nunca é preenchido.

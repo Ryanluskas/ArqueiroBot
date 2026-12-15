@@ -3,7 +3,9 @@ bot.py — Parceiro Santander | Simulação de Crédito Consignado
 """
 
 import os
+import json
 import re
+import tempfile
 import time
 import random
 import logging
@@ -29,7 +31,14 @@ try:
 except ImportError:
     _STEALTH_LIB = False
 
+import analise
 import otp_flow
+from refinanciamento import (
+    LIMITE_MARGEM_NEGATIVA,
+    VERSAO_CALCULO,
+    comparar_refinanciamento,
+    status_oportunidade,
+)
 
 try:
     import gmail_otp as _gmail_otp
@@ -43,11 +52,15 @@ except ImportError:
 ARQUIVO_ENTRADA = "clientes.csv"
 RESULTADO_XLSX  = "resultado_filtrado.xlsx"
 COM_REFIN_XLSX  = "com_refinanciamento.xlsx"
+RESULTADO_CSV   = "resultado_filtrado.csv"
+COM_REFIN_CSV   = "com_refinanciamento.csv"
 PROGRESSO_XLSX  = "_progresso.xlsx"   # estado completo p/ retomar (uso interno — não abrir)
+MAX_RECONEXOES_NAVEGADOR = 2
 DEBUG_MARGEM    = True   # salva _debug_margem.html quando não conseguir ler a margem
 URL_FORMULARIO  = "https://www.parceirosantander.com.br/spa-base/logged-area/recommendation/"
 URL_LANDING     = "https://www.parceirosantander.com.br/spa-base/landing-page"
 PASTA_DO_BOT    = os.path.dirname(os.path.abspath(__file__))
+ESTADO_EXECUCAO_JSON = os.path.join(PASTA_DO_BOT, "_estado_execucao.json")
 CONFIG_INI      = os.path.join(PASTA_DO_BOT, "config.ini")
 CREDENCIAIS_INI = os.path.join(PASTA_DO_BOT, "credenciais.ini")
 
@@ -127,8 +140,6 @@ BURST_MIN    = 8    # timing conservador (revertido da v13 — evita bloqueio do
 BURST_MAX    = 12
 DESCANSO_MIN = 45
 DESCANSO_MAX = 70
-
-COEFICIENTE  = 0.02100   # coeficiente para calcular valor liberado no refinanciamento
 
 STEALTH_JS = """
 try { Object.defineProperty(navigator, 'webdriver', {get: () => undefined, configurable: true}); } catch(e) {}
@@ -301,21 +312,72 @@ def _preencher_campo(page, rotulo: str, texto: str) -> bool:
     return False
 
 
+class NavegadorFechadoError(Exception):
+    """Levantada quando o navegador ou BrowserContext foi fechado inesperadamente."""
+
+
+def _erro_navegador_fechado(exc: BaseException) -> bool:
+    if isinstance(exc, NavegadorFechadoError):
+        return True
+    nome = exc.__class__.__name__.lower()
+    msg = str(exc).lower()
+    if "targetclosederror" in nome or "greenlet" in nome:
+        return True
+    sinais = (
+        "target page, context or browser has been closed",
+        "browser has been closed",
+        "context has been closed",
+        "browser closed",
+        "connection closed",
+        "cannot switch to a different thread",
+    )
+    return any(s in msg for s in sinais)
+
+
+def _contexto_vivo(ctx) -> bool:
+    if ctx is None:
+        return False
+    try:
+        _ = ctx.pages
+        return True
+    except Exception:
+        return False
+
+
+def _pagina_viva(page) -> bool:
+    if page is None:
+        return False
+    try:
+        if page.is_closed():
+            return False
+        _ = page.url
+        return True
+    except Exception:
+        return False
+
+
 def _url_real(page) -> str:
     try:
         return page.evaluate("window.location.href")
     except Exception:
-        return page.url
+        try:
+            return page.url
+        except Exception:
+            return ""
 
 def sessao_expirada(page) -> bool:
     # Página fechada devolve URL do cache e passava por "sessão viva": toda
     # ação seguinte estourava sem ninguém tentar relogar.
+    if page is None:
+        return True
     try:
         if page.is_closed():
             return True
     except Exception:
-        pass
+        return True
     url = _url_real(page).lower()
+    if not url:
+        return True
     return "landing-page" in url or "/login" in url or "logout" in url
 
 
@@ -861,17 +923,32 @@ def tentar_login_automatico(page) -> bool:
 
 def aguardar_relogin(page):
     ctx = page.context
+    if not _contexto_vivo(ctx):
+        raise NavegadorFechadoError("Navegador/contexto fechado ao verificar sessão.")
+
     found = _encontrar_pagina_formulario(ctx)
     if found is not None:
         return found
 
     logger.warning(f"Sessão expirada. URL: {_url_real(page)}")
-    _status_queue.put({"type": "sessao_expirada"})
+    _status_queue.put({"type": "sessao_expirada", "nivel": "AVISO"})
+
+    try:
+        if page.is_closed():
+            page = ctx.new_page()
+            _aplicar_stealth(page)
+    except Exception as exc:
+        if _erro_navegador_fechado(exc) or not _contexto_vivo(ctx):
+            raise NavegadorFechadoError("Navegador fechado durante recuperação de sessão.") from exc
 
     # Recuperação suave: "landing-page" muitas vezes é só um bounce transitório e a
     # sessão AINDA é válida. Tenta reentrar direto no formulário antes do login completo
     # (evita pedir OTP/senha à toa).
     for _ in range(2):
+        if python_stop_event.is_set():
+            return None
+        if not _contexto_vivo(ctx):
+            raise NavegadorFechadoError("Navegador fechado durante recuperação de sessão.")
         try:
             page.goto(URL_FORMULARIO, wait_until="domcontentloaded", timeout=15_000)
             time.sleep(2.5)
@@ -882,15 +959,17 @@ def aguardar_relogin(page):
                 return found
             if sessao_expirada(page):
                 break   # caiu de novo p/ landing/login → precisa logar mesmo
-        except Exception:
-            pass
+        except Exception as exc:
+            if _erro_navegador_fechado(exc) or not _contexto_vivo(ctx):
+                raise NavegadorFechadoError("Navegador fechado durante reentrada.") from exc
 
     try:
         if "landing" not in _url_real(page).lower():
             page.goto(URL_LANDING, wait_until="domcontentloaded", timeout=15_000)
             time.sleep(2)
-    except Exception:
-        pass
+    except Exception as exc:
+        if _erro_navegador_fechado(exc) or not _contexto_vivo(ctx):
+            raise NavegadorFechadoError("Navegador fechado ao abrir landing page.") from exc
 
     if tentar_login_automatico(page):
         found = _formulario_apos_login(ctx)
@@ -901,6 +980,8 @@ def aguardar_relogin(page):
         if python_stop_event.is_set():
             logger.info("Relogin interrompido pelo botão Parar.")
             return None
+        if not _contexto_vivo(ctx):
+            raise NavegadorFechadoError("Navegador fechado enquanto aguardava relogin.")
         if segundo % 5 == 0:
             found = _formulario_apos_login(ctx, navegar=False)
             if found is not None:
@@ -925,6 +1006,8 @@ def aguardar_relogin(page):
                 if found is not None:
                     return found
             except Exception as e:
+                if _erro_navegador_fechado(e) or not _contexto_vivo(ctx):
+                    raise NavegadorFechadoError("Navegador fechado durante relogin.") from e
                 logger.warning(f"Relogin: falha ao voltar para a landing: {e}")
         time.sleep(1)
 
@@ -954,21 +1037,44 @@ def _formulario_apos_login(ctx, navegar: bool = True):
 
 
 # ---------------------------------------------------------------------------
-# SALVAR EXCEL ORGANIZADO
+# SALVAR EXCEL ORGANIZADO E ESTADO DE EXECUÇÃO
 # ---------------------------------------------------------------------------
-# Colunas mostradas no Excel (na ordem certa)
+# Colunas mostradas no Excel e CSV (na ordem certa)
 _COLUNAS_FIXAS  = ["Nome", "CPF", "DDD", "Celular", "Telefone",
-                   "Margem_Livre", "Soma_Parcelas", "Total_Parcelas",
-                   "Saldo_Devedor_Total", "Reducao_Total"]
-# Colunas internas (controle do bot) e colunas de detalhe omitidas do output
+                   "Margem_Livre", "Qtd_Contratos", "Soma_Parcelas", "Total_Parcelas",
+                   "Saldo_Devedor_Total", "Taxa_Media", "Parcelas_Restantes_Min",
+                   "Parcelas_Restantes_Max", "Reducao_Total", "Liquido_Cliente",
+                   "Versao_Calculo", "Prazo_Principal", "Prazo_Recomendado",
+                   "Classificacao", "Score_Vantagem", "Status_Operacional",
+                   "Motivo_Status", "Alertas_Qualidade", "Status_Resultado",
+                   "Ultima_Atualizacao"]
+# Colunas internas (controle do bot) omitidas do output final
 _COLUNAS_OCULTAS = {"Tem_Emprestimo"}
-_PREFIXOS_OCULTOS = ("Saldo",)   # Saldo_devedor_N não aparece no Excel
+_PREFIXOS_OCULTOS = ()   # Saldo_Devedor_N e Saldo_Devedor_Total agora são preservados na exportação!
 
-def _to_excel_atomico(df: pd.DataFrame, caminho: str):
+
+def _exportar_atomico(df: pd.DataFrame, caminho: str):
     """Grava num temporário e substitui. Se o destino estiver aberto/bloqueado
     (ex.: aberto no Excel no Windows), tenta de novo e avisa — sem perder dados."""
-    tmp = caminho + ".tmp.xlsx"   # mantém extensão .xlsx para o engine aceitar
-    df.to_excel(tmp, index=False)
+    extensao = os.path.splitext(caminho)[1]
+    pasta_dest = os.path.dirname(os.path.abspath(caminho))
+    if pasta_dest:
+        os.makedirs(pasta_dest, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=pasta_dest,
+                                     prefix=f"{os.path.basename(caminho)}.",
+                                     suffix=extensao, delete=False) as arquivo:
+        tmp = arquivo.name
+    try:
+        if extensao == ".csv":
+            df.to_csv(tmp, index=False, sep=";", encoding="utf-8-sig")
+        else:
+            df.to_excel(tmp, index=False)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     for tentativa in range(3):
         try:
             os.replace(tmp, caminho)
@@ -980,7 +1086,7 @@ def _to_excel_atomico(df: pd.DataFrame, caminho: str):
            f"Excel. FECHE o arquivo. Dados preservados em '{tmp}'.")
     print(msg)
     try:
-        _status_queue.put({"type": "log", "msg": msg})
+        _status_queue.put({"type": "log", "nivel": "AVISO", "msg": msg})
     except Exception:
         pass
 
@@ -988,9 +1094,9 @@ def _to_excel_atomico(df: pd.DataFrame, caminho: str):
 def _salvar_excel(df: pd.DataFrame):
     """Salva o estado completo (progresso) + os arquivos finais limpos."""
     # Estado completo p/ retomar (todas as colunas, inclusive controle e saldo)
-    _to_excel_atomico(df, PROGRESSO_XLSX)
+    _exportar_atomico(df, PROGRESSO_XLSX)
 
-    # Arquivo final organizado (esconde colunas internas/saldo)
+    # Arquivo final organizado (esconde apenas colunas puramente internas)
     cols_fixas_presentes = [c for c in _COLUNAS_FIXAS if c in df.columns]
     cols_extra = sorted(
         c for c in df.columns
@@ -1000,19 +1106,84 @@ def _salvar_excel(df: pd.DataFrame):
     )
     ordem = cols_fixas_presentes + cols_extra
     df_out = df[ordem]
-    _to_excel_atomico(df_out, RESULTADO_XLSX)
+    _exportar_atomico(df_out, RESULTADO_XLSX)
+    _exportar_atomico(df_out, RESULTADO_CSV)
 
-    df_com = df[df["Tem_Emprestimo"] == "Sim"]
-    if not df_com.empty:
-        _to_excel_atomico(df_com[ordem], COM_REFIN_XLSX)
+    oportunidades = df["Tem_Emprestimo"].eq("Sim")
+    if "Versao_Calculo" in df.columns and df["Versao_Calculo"].eq(VERSAO_CALCULO).any():
+        oportunidades &= df["Versao_Calculo"].eq(VERSAO_CALCULO)
+    df_com = df[oportunidades]
+    if not df_com.empty or os.path.exists(COM_REFIN_XLSX) or os.path.exists(COM_REFIN_CSV):
+        _exportar_atomico(df_com[ordem], COM_REFIN_XLSX)
+        _exportar_atomico(df_com[ordem], COM_REFIN_CSV)
+
+
+def carregar_estado_execucao() -> dict:
+    """Lê telemetria persistida da execução anterior (_estado_execucao.json)."""
+    padrao = {
+        "tempo_decorrido_s": 0.0,
+        "clientes_cronometrados": 0,
+        "soma_duracao_clientes_s": 0.0,
+        "ultimo_cliente": None,
+        "atualizado_em": "",
+    }
+    try:
+        if os.path.exists(ESTADO_EXECUCAO_JSON):
+            with open(ESTADO_EXECUCAO_JSON, "r", encoding="utf-8") as fh:
+                dados = json.load(fh)
+            if isinstance(dados, dict):
+                padrao.update({
+                    "tempo_decorrido_s": float(dados.get("tempo_decorrido_s") or 0.0),
+                    "clientes_cronometrados": int(dados.get("clientes_cronometrados") or 0),
+                    "soma_duracao_clientes_s": float(dados.get("soma_duracao_clientes_s") or 0.0),
+                    "ultimo_cliente": dados.get("ultimo_cliente"),
+                    "atualizado_em": str(dados.get("atualizado_em") or ""),
+                })
+    except Exception as exc:
+        logger.debug(f"Falha ao ler estado de execução: {exc}")
+    return padrao
+
+
+def salvar_estado_execucao(estado: dict) -> None:
+    """Persiste telemetria de execução de forma atômica."""
+    caminho = ESTADO_EXECUCAO_JSON
+    pasta_dest = os.path.dirname(os.path.abspath(caminho))
+    if pasta_dest:
+        os.makedirs(pasta_dest, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=pasta_dest,
+                                     prefix=f"{os.path.basename(caminho)}.",
+                                     suffix=".json", delete=False,
+                                     mode="w", encoding="utf-8") as arquivo:
+        tmp = arquivo.name
+        json.dump(estado, arquivo, ensure_ascii=False, indent=2)
+        arquivo.flush()
+        try:
+            os.fsync(arquivo.fileno())
+        except OSError:
+            pass
+    try:
+        os.replace(tmp, caminho)
+    except PermissionError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
 
 
 # ---------------------------------------------------------------------------
 # DADOS
 # ---------------------------------------------------------------------------
-_COLUNAS_CONTROLE = ("Telefone", "Tem_Emprestimo", "Margem_Livre",
+_COLUNAS_CONTROLE = ("Telefone", "Tem_Emprestimo", "Margem_Livre", "Qtd_Contratos",
                      "Soma_Parcelas", "Total_Parcelas", "Saldo_Devedor_Total",
-                     "Reducao_Total")
+                     "Taxa_Media", "Parcelas_Restantes_Min", "Parcelas_Restantes_Max",
+                     "Reducao_Total", "Liquido_Cliente", "Versao_Calculo",
+                     "Prazo_Principal", "Prazo_Recomendado", "Classificacao",
+                     "Score_Vantagem", "Status_Operacional", "Motivo_Status",
+                     "Alertas_Qualidade", "Status_Resultado", "Ultima_Atualizacao")
+
+
+def _colunas_simulacao(comparacao: dict) -> dict:
+    return analise.colunas_simulacao_para_df(comparacao)
 
 
 def _garantir_colunas_controle(df: pd.DataFrame) -> pd.DataFrame:
@@ -1023,6 +1194,8 @@ def _garantir_colunas_controle(df: pd.DataFrame) -> pd.DataFrame:
             df[col] = ""
     df = df.fillna("")
     vazio    = df["Tem_Emprestimo"].astype(str).str.strip() == ""
+    df.loc[vazio, "Tem_Emprestimo"] = df.loc[vazio, "Status_Resultado"]
+    vazio = vazio & df["Versao_Calculo"].eq("") & df["Tem_Emprestimo"].eq("")
     tem_red  = df["Reducao_Total"].astype(str).str.strip() != ""
     tem_soma = df["Soma_Parcelas"].astype(str).str.strip() != ""
     # liberou -> Sim ; tinha contrato mas não liberou -> Não ; resto fica p/ processar
@@ -1058,23 +1231,29 @@ def carregar_dados() -> pd.DataFrame:
             alvo = "DDD"
         elif "celular" in lc or "fone" in lc or "tel" in lc:
             alvo = "Celular"
-            
+
         if alvo and alvo not in ja_mapeados:
             rename[c] = alvo
             ja_mapeados.add(alvo)
-            
+
     df = df.rename(columns=rename)
     for col in ("Nome", "CPF", "DDD", "Celular"):
         if col not in df.columns:
             df[col] = ""
 
-    df["Telefone"]        = ""
-    df["Tem_Emprestimo"]  = ""   # controle interno — não aparece no Excel final
-    df["Margem_Livre"]    = ""
-    df["Soma_Parcelas"]   = ""
-    df["Total_Parcelas"]  = ""
-    df["Reducao_Total"]   = ""
+    for col in _COLUNAS_CONTROLE:
+        df[col] = ""
     return df
+
+
+def carregar_e_reconstruir_dados(*, salvar: bool = False) -> tuple[pd.DataFrame, dict]:
+    """Carrega os dados atuais, reconstrói indicadores/saldos/classificações e opcionalmente persiste."""
+    df = _garantir_colunas_controle(carregar_dados())
+    df_rec, metricas = analise.reconstruir_dataframe(df)
+    df_rec = _garantir_colunas_controle(df_rec)
+    if salvar and (os.path.exists(PROGRESSO_XLSX) or os.path.exists(RESULTADO_XLSX)):
+        _salvar_excel(df_rec)
+    return df_rec, metricas
 
 
 # ---------------------------------------------------------------------------
@@ -1520,43 +1699,6 @@ def _preencher_dados_empregador(page):
         logger.debug(f"  erro ao tratar matricula em bot.py: {e}")
 
 
-def _parse_br_float(s: str) -> float:
-    """'3.411,50' → 3411.5  |  '3.411' → 3411.0  |  '0,00' → 0.0"""
-    s = s.strip()
-    if "," in s:
-        s = s.replace(".", "").replace(",", ".")
-    else:
-        if re.search(r"\.\d{3}$", s):
-            s = s.replace(".", "")
-    try:
-        return float(s)
-    except ValueError:
-        return 0.0
-
-
-def _calcular_reducao(contratos: list[dict]) -> float:
-    """
-    Valor liberado no refinanciamento (fórmula única):
-
-        soma_parcelas / COEFICIENTE - soma_saldo_devedor
-
-    Positivo  -> libera esse valor.
-    Negativo  -> não libera.
-    """
-    soma_parcelas = 0.0
-    soma_saldo    = 0.0
-    for c in contratos:
-        vp = c.get("valor_parcela", "")
-        sd = c.get("saldo_devedor", "")
-        if vp:
-            soma_parcelas += _parse_br_float(vp.replace("R$", "").strip())
-        if sd:
-            soma_saldo    += _parse_br_float(sd.replace("R$", "").strip())
-    if soma_parcelas == 0.0:
-        return 0.0
-    return (soma_parcelas / COEFICIENTE) - soma_saldo
-
-
 def _capturar_contratos_cards(page) -> list[dict]:
     """
     Lê os cards da tela 'Selecione os contratos que deseja refinanciar'.
@@ -1566,6 +1708,7 @@ def _capturar_contratos_cards(page) -> list[dict]:
 
     def _extrair_card(texto: str) -> dict:
         """Extrai todos os campos de um bloco de texto de card."""
+        texto = (texto or "").replace("\xa0", " ")
         c: dict = {}
         # Número do contrato (ex: 9*****97, 7******86)
         m = re.search(r'(\d+\*+\d+)', texto)
@@ -1578,19 +1721,19 @@ def _capturar_contratos_cards(page) -> list[dict]:
         if m:
             c['parcelas'] = m.group(1)
         # Valor da parcela — tolerante: pula "R$"/espaço/quebra (\D) e pega o valor BR (1.234,56)
-        m = re.search(r'Valor\s*da\s*parcela\D{0,20}?([\d.]+,\d{2})', texto, re.IGNORECASE)
+        m = re.search(r'Valor\s*da\s*parcela\D{0,40}?([\d.]+,\d{2})', texto, re.IGNORECASE)
         if m:
             c['valor_parcela'] = f"R$ {m.group(1)}"
         # Taxa
-        m = re.search(r'Taxa[\s\S]{0,10}?([\d,]+%?\s*a\.?\s*m\.?)', texto, re.IGNORECASE)
+        m = re.search(r'Taxa[\s\S]{0,15}?([\d,]+%?\s*a\.?\s*m\.?)', texto, re.IGNORECASE)
         if m:
             c['taxa'] = m.group(1).strip()
         # Parcelas pagas
-        m = re.search(r'Parcelas pagas[\s\S]{0,10}?(\d+)', texto, re.IGNORECASE)
+        m = re.search(r'Parcelas\s*pagas[\s\S]{0,15}?(\d+)', texto, re.IGNORECASE)
         if m:
             c['parcelas_pagas'] = m.group(1)
         # Saldo devedor — tolerante: pula "R$"/espaço/quebra (\D) e pega o valor BR (1.234,56)
-        m = re.search(r'Saldo\s*devedor\D{0,20}?([\d.]+,\d{2})', texto, re.IGNORECASE)
+        m = re.search(r'Saldo\s*devedor\D{0,40}?([\d.]+,\d{2})', texto, re.IGNORECASE)
         if m:
             c['saldo_devedor'] = f"R$ {m.group(1)}"
         return c
@@ -1740,7 +1883,7 @@ def _capturar_margem(page) -> str:
             }
             return walk(document.body || document.documentElement);
         }""") or ""
-        m = re.search(r'Margem\s*livre[\s\S]{0,25}?(-?\s?R\$\s?[\d.]+,\d{2})',
+        m = re.search(r'Margem\s*livre[\s\S]{0,25}?([-−]?\s*R\$\s*[-−]?\s*[\d.]+,\d{2})',
                       deep, re.IGNORECASE)
         if m:
             return re.sub(r'\s+', ' ', m.group(1)).strip()
@@ -1809,7 +1952,7 @@ def _capturar_margem(page) -> str:
         return t;
       }
       const txt = allText(document.body || document.documentElement);
-      const m = txt.match(/Margem\s+(?:livre|dispon[ií]vel)[\s:]*(-?\s*R\$\s*[\d.,]+)/i);
+      const m = txt.match(/Margem\s+(?:livre|dispon[ií]vel)[\s:]*([-−]?\s*R\$\s*[-−]?\s*[\d.]+,\d{2})/i);
       if (m) return m[1].replace(/\s+/g,' ').trim();
       return '';
     }
@@ -1833,7 +1976,7 @@ def _capturar_margem(page) -> str:
                          loc.get_attribute("value") or "",
                          loc.get_attribute("placeholder") or ""):
                 cand = cand.strip()
-                if cand and any(ch.isdigit() for ch in cand):
+                if _eh_valor_moeda(cand):
                     return cand
         except Exception:
             pass
@@ -2052,10 +2195,10 @@ def _clicar_calcular_margem(page) -> str:
     return _capturar_margem(page)
 
 
-def verificar_refinanciamento(page) -> tuple[str, float, list[dict], str]:
+def verificar_refinanciamento(page, *, prazos_elegiveis=None) -> tuple[str, dict, list[dict], str]:
     """
     Fluxo completo por cliente.
-    Retorna ("Sim", reducao_total, contratos, margem_livre) ou ("Não", 0.0, [], "").
+    Retorna (status do portal, comparação, contratos, margem livre).
     A presença da tela 'Selecione os contratos' = "Sim".
     """
     try:
@@ -2097,10 +2240,13 @@ def verificar_refinanciamento(page) -> tuple[str, float, list[dict], str]:
             pass
     if n_links == 0:
         logger.info("  Sem 'Simular Refinanciamento' visível -> Não")
-        return "Não", 0.0, [], margem_inicial
+        return "Não", comparar_refinanciamento([], margem_inicial, prazos_elegiveis=prazos_elegiveis), [], margem_inicial
 
     logger.info(f"  {n_links} convênio(s) com refinanciamento")
     achou_contrato  = False
+    algum_form_ok   = False
+    alguma_falha_form = False
+    algum_erro_convenio = False
     todos_contratos: list[dict] = []
     contratos_vistos: set = set()
     margem_capturada = ""
@@ -2144,6 +2290,7 @@ def verificar_refinanciamento(page) -> tuple[str, float, list[dict], str]:
                 time.sleep(1.0)
 
             if form_visivel:
+                algum_form_ok = True
                 logger.info("  Form 'Dados do empregador' detectado — preenchendo")
                 # A margem livre fica NESTE form (ex.: "R$ 1.838,40" / "-R$ 244,84"),
                 # no input formcontrolname="benefitMargin", preenchido de forma
@@ -2168,6 +2315,7 @@ def verificar_refinanciamento(page) -> tuple[str, float, list[dict], str]:
                     logger.info(f"  Margem livre pós-cálculo: {m_val}")
                     print(f"  Margem livre (pós-cálculo): {m_val}")
             else:
+                alguma_falha_form = True
                 logger.warning("  Form 'Dados do empregador' NÃO detectado após 25s")
                 _dump_stepper_debug(page)   # salva HTML real p/ acertar seletores
 
@@ -2303,16 +2451,31 @@ def verificar_refinanciamento(page) -> tuple[str, float, list[dict], str]:
                 pass
 
         except Exception as e:
+            if _erro_navegador_fechado(e) or not _contexto_vivo(page.context):
+                raise NavegadorFechadoError(f"Navegador fechado durante consulta de convênio: {e}") from e
+            algum_erro_convenio = True
             logger.warning(f"  Erro convênio {i+1}: {e}")
             try:
                 page.goto(sim_url, wait_until="domcontentloaded", timeout=15_000)
-            except Exception:
-                pass
+            except Exception as e_goto:
+                if _erro_navegador_fechado(e_goto) or not _contexto_vivo(page.context):
+                    raise NavegadorFechadoError(f"Navegador fechado ao retornar da consulta: {e_goto}") from e_goto
 
-    # Valor liberado considerando TODOS os contratos (fórmula única)
-    reducao_total = _calcular_reducao(todos_contratos)
-    status = "Sim" if achou_contrato else "Não"
-    return status, reducao_total, todos_contratos, (margem_capturada or margem_inicial)
+    margem = margem_capturada or margem_inicial
+    comparacao = comparar_refinanciamento(todos_contratos, margem, prazos_elegiveis=prazos_elegiveis)
+    if achou_contrato:
+        status = "Sim"
+    elif (alguma_falha_form or algum_erro_convenio) and not algum_form_ok:
+        status = "Pendente"
+        comparacao["motivo_consulta"] = (
+            "formulario_nao_carregado" if alguma_falha_form else "consulta_incompleta"
+        )
+    else:
+        status = "Não"
+    for prazo, simulacao in comparacao["simulacoes"].items():
+        logger.info("  %sx [%s] %s: %s", prazo, simulacao["elegibilidade"],
+                    simulacao["situacao"], simulacao["contratos"])
+    return status, comparacao, todos_contratos, margem
 
 
 def _clicar_botao_texto(page, texto: str) -> bool:
@@ -2435,32 +2598,106 @@ def _aba_protegida(url: str, esperando_codigo: bool = False) -> bool:
     return False
 
 
-def _fechar_abas_extras(ctx, page_principal):
+def _fechar_abas_extras(ctx, page_principal, abas_abertas: dict | None = None):
     # Enquanto o portal espera o código, nenhuma aba é fechada: a tela do
     # código costuma vir em popup e era morta antes de ser usada.
+    if ctx is None or not _contexto_vivo(ctx):
+        return
     esperando = _aguardando_otp.is_set()
     if esperando:
         return
+    agora = time.time()
     for p in list(ctx.pages):
         if p is page_principal:
             continue
         try:
-            if _aba_protegida(_url_real(p), esperando):
+            if p.is_closed():
+                continue
+            url = _url_real(p)
+            if abas_abertas is not None and (url or "").strip().lower() in ("", "about:blank"):
+                abertura = abas_abertas.get(id(p), agora)
+                if agora - abertura < 3.0:
+                    continue
+            if _aba_protegida(url, esperando):
                 continue
             p.close()
         except Exception as e:
+            if _erro_navegador_fechado(e):
+                return
             logger.debug(f"nao consegui fechar aba extra: {e}")
+
+
+def _montar_telemetria(estado: dict, metricas: dict, restante: int) -> dict:
+    decorrido = float(estado.get("tempo_decorrido_s") or 0.0)
+    cron = int(estado.get("clientes_cronometrados") or 0)
+    soma_dur = float(estado.get("soma_duracao_clientes_s") or 0.0)
+    media = (soma_dur / cron) if cron > 0 else None
+    cph = (3600.0 / media) if (media is not None and media > 0) else None
+    eta = (media * restante) if (media is not None and restante > 0) else (0.0 if restante == 0 else None)
+    return {
+        "tempo_decorrido_s": round(decorrido, 1),
+        "tempo_medio_s": round(media, 1) if media is not None else None,
+        "clientes_por_hora": round(cph, 1) if cph is not None else None,
+        "eta_s": round(eta, 1) if eta is not None else None,
+        "ultimo_cliente": estado.get("ultimo_cliente"),
+        "restantes": restante,
+    }
+
+
+def _contar_pendentes_execucao(df: pd.DataFrame, modo: str) -> int:
+    return sum(
+        1 for _, row in df.fillna("").iterrows()
+        if not analise.linha_ja_finalizada(row.to_dict(), modo=modo)
+    )
 
 
 # ---------------------------------------------------------------------------
 # LOOP PRINCIPAL
 # ---------------------------------------------------------------------------
-def processar_clientes(page, df: pd.DataFrame) -> pd.DataFrame:
+def processar_clientes(page, df: pd.DataFrame, *, modo: str = "continuar") -> pd.DataFrame:
+    df = _garantir_colunas_controle(df)
     total = len(df)
     processados_no_burst = 0
     proximo_descanso = random.randint(BURST_MIN, BURST_MAX)
+    estado = carregar_estado_execucao()
+    metricas = analise.calcular_metricas_lote(df)
+    restante = _contar_pendentes_execucao(df, modo)
+
+    def _emitir_progresso(pos: int, nome: str, cpf: str, status: str, *,
+                          etapa: str = "", comparacao=None, nivel: str = "INFO",
+                          resumo: str = "", registro: dict | None = None):
+        telemetria = _montar_telemetria(estado, metricas, restante)
+        sim_n = int((df["Tem_Emprestimo"] == "Sim").sum())
+        nao_n = int((df["Tem_Emprestimo"] == "Não").sum())
+        pend_n = int((df["Tem_Emprestimo"] == "Pendente").sum())
+        erros_n = int(df["Tem_Emprestimo"].isin(["Erro", "CPF Inválido"]).sum())
+        _status_queue.put({
+            "type": "progress",
+            "idx": pos,
+            "total": total,
+            "nome": nome,
+            "cpf": cpf,
+            "status": status,
+            "etapa": etapa,
+            "comparacao": comparacao,
+            "sim": sim_n,
+            "nao": nao_n,
+            "pendentes": pend_n,
+            "erros": erros_n,
+            "metricas": metricas,
+            "telemetria": telemetria,
+            "nivel": nivel,
+            "resumo": resumo,
+            "registro": registro,
+        })
 
     for pos, (idx, linha) in enumerate(df.iterrows(), 1):
+        if python_stop_event.is_set():
+            break
+
+        # Se já entrou pausado, aguarda retomar antes do próximo cliente
+        while _pause_event.is_set() and not python_stop_event.is_set():
+            time.sleep(0.25)
         if python_stop_event.is_set():
             break
 
@@ -2469,15 +2706,17 @@ def processar_clientes(page, df: pd.DataFrame) -> pd.DataFrame:
             from coreguard import CoreGuard
             _cg = CoreGuard("arqueiro_bot", auto_background_refresh=False)
             if not _cg.is_authorized():
-                _status_queue.put({"type": "log", "msg": "Parando lote: licença CoreGuard suspensa ou revogada."})
+                _status_queue.put({
+                    "type": "log",
+                    "nivel": "AVISO",
+                    "msg": "Parando lote: licença CoreGuard suspensa ou revogada.",
+                })
                 python_stop_event.set()
                 break
         except Exception:
             pass
 
-        # Resume: pula só os já finalizados. "Erro"/"CPF Inválido" são reprocessados.
-        ja_feito = str(df.at[idx, "Tem_Emprestimo"]).strip()
-        if ja_feito in ("Sim", "Não"):
+        if analise.linha_ja_finalizada(linha.to_dict(), modo=modo):
             continue
 
         nome    = str(linha.get("Nome",    "Lead")).strip() or "Lead"
@@ -2486,125 +2725,180 @@ def processar_clientes(page, df: pd.DataFrame) -> pd.DataFrame:
         celular = str(linha.get("Celular", "")).strip()
 
         cpf_digits = "".join(ch for ch in cpf if ch.isdigit())
-        # CPF vindo de planilha perde ZEROS À ESQUERDA quando é salvo como número
-        # (ex.: 000.000.000-00 -> 629627100). Recupera repondo os zeros à esquerda.
-        # (Comprovado: zfill valida 100% dos CPFs curtos da base; pad à direita geraria
-        #  o CPF de OUTRA pessoa.)
         if len(cpf_digits) > 11:
             cpf_digits = cpf_digits.lstrip("0")   # tira zeros à esquerda sobrando
         if 0 < len(cpf_digits) < 11:
             cpf_digits = cpf_digits.zfill(11)      # repõe zeros à esquerda perdidos
         if len(cpf_digits) != 11:
             df.at[idx, "Tem_Emprestimo"] = "CPF Inválido"
+            df.at[idx, "Status_Resultado"] = "CPF Inválido"
+            df.at[idx, "Motivo_Status"] = "cpf_invalido"
+            df.at[idx, "Ultima_Atualizacao"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            reg_invalido = analise.enriquecer_linha_df(df, idx, recalcular_simulacao=False)
             _salvar_excel(df)
-            _status_queue.put({"type": "log", "msg": f"CPF inválido: {nome}"})
+            metricas = analise.calcular_metricas_lote(df)
+            restante = max(restante - 1, 0)
+            estado["ultimo_cliente"] = {
+                "nome": nome, "cpf": cpf, "status_operacional": "Erro",
+                "classificacao": "—", "horario": datetime.now().strftime("%H:%M:%S"),
+                "resumo": "CPF inválido",
+            }
+            estado["atualizado_em"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            salvar_estado_execucao(estado)
+            _emitir_progresso(
+                pos, nome, cpf, "CPF Inválido",
+                etapa="Validação de CPF", nivel="AVISO",
+                resumo="CPF inválido na base", registro=reg_invalido,
+            )
             print(f"  [SKIP] CPF inválido: {nome} ({cpf})")
             continue
 
-        sim_n   = int((df["Tem_Emprestimo"] == "Sim").sum())
-        nao_n   = int((df["Tem_Emprestimo"] == "Não").sum())
-        erros_n = int(df["Tem_Emprestimo"].isin(["Erro", "CPF Inválido"]).sum())
-
-        _status_queue.put({
-            "type": "progress", "idx": pos, "total": total,
-            "nome": nome, "cpf": cpf, "status": "Processando...", "reducao": 0.0,
-            "sim": sim_n, "nao": nao_n, "erros": erros_n,
-        })
+        inicio_cliente = time.monotonic()
+        _emitir_progresso(pos, nome, cpf, "Processando...", etapa="Verificando sessão", nivel="INFO")
 
         logger.info(f"[{pos}/{total}] {nome} CPF:{cpf_digits}")
         print(f"[{pos}/{total}] Processando: {nome} CPF:{cpf_digits}")
+        ctx = getattr(page, "context", None)
+        if ctx is not None and not _contexto_vivo(ctx):
+            salvar_estado_execucao(estado)
+            raise NavegadorFechadoError("Navegador/BrowserContext fechado antes da consulta.")
+
         _keepalive(page)
-        _fechar_abas_extras(page.context, page)
+        _fechar_abas_extras(ctx, page)
 
         if sessao_expirada(page):
+            _emitir_progresso(pos, nome, cpf, "Processando...", etapa="Recuperando sessão do portal", nivel="AVISO")
             nova = aguardar_relogin(page)
             if nova is None:
                 break
             page = nova
+            ctx = getattr(page, "context", None)
             processados_no_burst = 0
             proximo_descanso = random.randint(BURST_MIN, BURST_MAX)
 
         time.sleep(1.0)   # throttle entre clientes (timing seguro original)
 
         status    = "Erro"
-        reducao   = 0.0
+        comparacao = None
         contratos: list[dict] = []
         margem    = ""
         tel_usado = ""
         tel_valido = False
+        motivo_status = ""
+        interrompido_navegador = False
+
         for tentativa in range(2):
+            if python_stop_event.is_set():
+                break
             try:
-                voltar_ao_formulario(page)   # garante a tela do formulário (CPF/nome/celular) antes de preencher
+                _emitir_progresso(pos, nome, cpf, "Processando...", etapa="Abrindo formulário", nivel="INFO")
+                voltar_ao_formulario(page)
+                _emitir_progresso(pos, nome, cpf, "Processando...", etapa="Preenchendo dados do cliente", nivel="INFO")
                 tel_usado, tel_valido = preencher_formulario(page, nome, cpf_digits, ddd, celular)
+                _emitir_progresso(pos, nome, cpf, "Processando...", etapa="Acessando simulação consignado", nivel="INFO")
                 clicar_simular_consignado(page)
                 fechar_modais(page)
-                status, reducao, contratos, margem = verificar_refinanciamento(page)
+                _emitir_progresso(pos, nome, cpf, "Processando...", etapa="Consultando contratos e margem", nivel="INFO")
+                status, comparacao, contratos, margem = verificar_refinanciamento(page)
+                if isinstance(comparacao, dict) and comparacao.get("motivo_consulta"):
+                    motivo_status = str(comparacao["motivo_consulta"])
                 logger.info(f"  -> {status} | margem={margem or '-'} | {len(contratos)} contrato(s)")
                 print(f"  -> {status} | margem={margem or '-'} | {len(contratos)} contrato(s)")
                 break
             except PlaywrightTimeoutError as e:
+                if _erro_navegador_fechado(e) or (ctx is not None and not _contexto_vivo(ctx)):
+                    interrompido_navegador = True
+                    break
                 logger.warning(f"  TIMEOUT t{tentativa+1}: {str(e)[:60]}")
                 if tentativa == 0:
                     if sessao_expirada(page):
+                        _emitir_progresso(pos, nome, cpf, "Processando...", etapa="Relogando após timeout", nivel="AVISO")
                         nova = aguardar_relogin(page)
                         if nova:
                             page = nova
+                            ctx = getattr(page, "context", None)
                     else:
                         time.sleep(2)
                 else:
                     status = "Erro"
+                    motivo_status = "timeout_portal"
             except Exception as e:
+                if _erro_navegador_fechado(e) or (ctx is not None and not _contexto_vivo(ctx)):
+                    if ctx is not None and _contexto_vivo(ctx) and tentativa == 0:
+                        logger.warning(f"  Aba fechada (t1), tentando recuperar no mesmo contexto: {e}")
+                        try:
+                            page = ctx.new_page()
+                            _aplicar_stealth(page)
+                            nova = aguardar_relogin(page)
+                            if nova:
+                                page = nova
+                                continue
+                        except Exception as e_rec:
+                            if _erro_navegador_fechado(e_rec):
+                                interrompido_navegador = True
+                                break
+                    interrompido_navegador = True
+                    break
                 msg = str(e)
                 logger.warning(f"  ERRO t{tentativa+1}: {msg}")
                 if "não disponível" in msg.lower() or "consórcio" in msg.lower():
                     status = "Não"
+                    motivo_status = "consorcio" if "consórcio" in msg.lower() else "produto_nao_disponivel"
+                    comparacao = comparar_refinanciamento([], margem)
                     break
                 if tentativa == 0:
                     if sessao_expirada(page):
+                        _emitir_progresso(pos, nome, cpf, "Processando...", etapa="Relogando após falha de sessão", nivel="AVISO")
                         nova = aguardar_relogin(page)
                         if nova:
                             page = nova
+                            ctx = getattr(page, "context", None)
                     else:
                         time.sleep(2)
                 else:
                     status = "Erro"
+                    motivo_status = "erro_portal"
 
-        # Valor liberado: soma_parcelas / 0,021 - saldo_devedor_total
-        reducao_valor = _calcular_reducao(contratos) if contratos else 0.0
-        # LOG DEBUG — ver o que tem nos contratos antes de salvar
-        for _i, _c in enumerate(contratos, 1):
-            logger.info(f"  [SALVAR] Contrato {_i}: {_c}")
+        if interrompido_navegador:
+            # Preserva o cliente atual sem gravar erro falso para retomada limpa
+            estado["atualizado_em"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            salvar_estado_execucao(estado)
+            raise NavegadorFechadoError(f"Navegador fechado durante o processamento de {nome}.")
 
-        # Status final: só "Sim" quando realmente libera valor positivo
-        if status == "Sim" and reducao_valor <= 0:
-            status = "Não"
+        if python_stop_event.is_set():
+            break
 
-        # Soma das parcelas mensais
-        soma_parc = sum(
-            _parse_br_float(c.get("valor_parcela", "0").replace("R$", "").strip())
-            for c in contratos if c.get("valor_parcela")
-        )
+        _emitir_progresso(pos, nome, cpf, "Processando...", etapa="Calculando e salvando simulação", nivel="INFO")
+
+        principal = {}
+        if comparacao is not None:
+            if not motivo_status:
+                status = status_oportunidade(comparacao)
+            principal = comparacao["simulacoes"].get(str(comparacao["prazo_principal"]), {})
+            for coluna, valor in _colunas_simulacao(comparacao).items():
+                if coluna not in df.columns:
+                    df[coluna] = ""
+                df.at[idx, coluna] = valor
 
         # Total de parcelas (em quantas vezes estão os empréstimos)
         total_parc = sum(
             int(c["parcelas"]) for c in contratos
-            if c.get("parcelas", "").isdigit()
-        )
-
-        # Soma dos saldos devedores de TODOS os contratos (é o "saldo devedor" da planilha)
-        soma_saldo = sum(
-            _parse_br_float(c.get("saldo_devedor", "0").replace("R$", "").strip())
-            for c in contratos if c.get("saldo_devedor")
+            if str(c.get("parcelas", "")).isdigit()
         )
 
         # Salva resultado — telefone só é gravado se for um celular real (não placeholder)
-        df.at[idx, "Telefone"]       = str(tel_usado) if tel_valido else ""
-        df.at[idx, "Tem_Emprestimo"] = str(status)   # controle interno
-        df.at[idx, "Margem_Livre"]   = str(margem)
-        df.at[idx, "Soma_Parcelas"]  = f"{soma_parc:.2f}" if soma_parc > 0 else ""
-        df.at[idx, "Total_Parcelas"] = str(total_parc) if total_parc > 0 else ""
-        df.at[idx, "Reducao_Total"]  = f"{reducao_valor:.2f}" if reducao_valor > 0 else ""
-        df.at[idx, "Saldo_Devedor_Total"] = f"{soma_saldo:.2f}" if soma_saldo > 0 else ""
+        df.at[idx, "Telefone"]            = str(tel_usado) if tel_valido else ""
+        df.at[idx, "Tem_Emprestimo"]      = str(status)   # controle interno
+        df.at[idx, "Status_Resultado"]    = status
+        df.at[idx, "Motivo_Status"]       = motivo_status
+        df.at[idx, "Margem_Livre"]        = str(margem)
+        df.at[idx, "Soma_Parcelas"]       = principal.get("soma_parcelas", "")
+        df.at[idx, "Total_Parcelas"]      = str(total_parc) if total_parc > 0 else ""
+        df.at[idx, "Reducao_Total"]       = principal.get("liberacao", "")
+        df.at[idx, "Liquido_Cliente"]     = principal.get("cliente", "")
+        df.at[idx, "Saldo_Devedor_Total"] = principal.get("soma_saldos", "")
+        df.at[idx, "Ultima_Atualizacao"]  = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
         _MAP_CAMPO = {
             'contrato':      'Contrato',
             'parcelas':      'Parcelas',
@@ -2614,38 +2908,71 @@ def processar_clientes(page, df: pd.DataFrame) -> pd.DataFrame:
             'saldo_devedor': 'Saldo_Devedor',
         }
         for n_c, c in enumerate(contratos, 1):
-            # Garante que todos os campos do mapa são salvos, mesmo os vazios
-            todos_campos = {**{k: "" for k in _MAP_CAMPO}, **c}
-            for campo, val in todos_campos.items():
-                col = f"{_MAP_CAMPO.get(campo, campo.capitalize())}_{n_c}"
+            for campo, nome_coluna in _MAP_CAMPO.items():
+                col = f"{nome_coluna}_{n_c}"
                 if col not in df.columns:
                     df[col] = ""
-                if val:  # só sobrescreve se tiver valor
-                    df.at[idx, col] = val
-            # Log debug dos saldos
-            logger.info(f'  Contrato {n_c}: {c.get(chr(99)+chr(111)+chr(110)+chr(116)+chr(114)+chr(97)+chr(116)+chr(111),"?")} | parcela={c.get("valor_parcela","")} | saldo={c.get("saldo_devedor","")}'
-            )
+                df.at[idx, col] = c.get(campo) or ""
+
+        reg_analise = analise.enriquecer_linha_df(df, idx, recalcular_simulacao=False)
         _salvar_excel(df)
 
-        sim_n   = int((df["Tem_Emprestimo"] == "Sim").sum())
-        nao_n   = int((df["Tem_Emprestimo"] == "Não").sum())
-        erros_n = int(df["Tem_Emprestimo"].isin(["Erro", "CPF Inválido"]).sum())
+        duracao_cliente = max(time.monotonic() - inicio_cliente, 0.01)
+        estado["tempo_decorrido_s"] = float(estado.get("tempo_decorrido_s") or 0.0) + duracao_cliente
+        estado["clientes_cronometrados"] = int(estado.get("clientes_cronometrados") or 0) + 1
+        estado["soma_duracao_clientes_s"] = float(estado.get("soma_duracao_clientes_s") or 0.0) + duracao_cliente
 
-        _status_queue.put({
-            "type": "progress", "idx": pos, "total": total,
-            "nome": nome, "cpf": cpf, "status": status, "reducao": reducao_valor,
-            "sim": sim_n, "nao": nao_n, "erros": erros_n,
-        })
+        st_op = reg_analise["status_operacional"]
+        cl_op = reg_analise["classificacao"]
+        resumo_log = f"{st_op} ({cl_op})" if cl_op not in ("", "—") else st_op
+        if st_op == analise.STATUS_OP_COM_OPORTUNIDADE:
+            l120 = analise.formatar_moeda_br(reg_analise["liberacao_120x"])
+            l144 = analise.formatar_moeda_br(reg_analise["liberacao_144x"])
+            resumo_log = f"Classe {cl_op} · 120x {l120} · 144x {l144}"
+            nivel_log = "SUCESSO"
+        elif st_op == analise.STATUS_OP_ERRO:
+            nivel_log = "ERRO"
+        elif st_op in (analise.STATUS_OP_PENDENTE, analise.STATUS_OP_MARGEM_INSUFICIENTE):
+            nivel_log = "AVISO"
+        else:
+            nivel_log = "INFO"
 
-        voltar_ao_formulario(page)
+        estado["ultimo_cliente"] = {
+            "nome": nome,
+            "cpf": cpf,
+            "status_operacional": st_op,
+            "classificacao": cl_op,
+            "horario": datetime.now().strftime("%H:%M:%S"),
+            "resumo": resumo_log,
+        }
+        estado["atualizado_em"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        salvar_estado_execucao(estado)
+
+        metricas = analise.calcular_metricas_lote(df)
+        restante = _contar_pendentes_execucao(df, modo)
+
+        _emitir_progresso(
+            pos, nome, cpf, st_op,
+            etapa="Concluído", comparacao=comparacao,
+            nivel=nivel_log, resumo=resumo_log, registro=reg_analise,
+        )
+
+        try:
+            voltar_ao_formulario(page)
+        except Exception as exc:
+            if _erro_navegador_fechado(exc) or (ctx is not None and not _contexto_vivo(ctx)):
+                raise NavegadorFechadoError(f"Navegador fechado após salvar {nome}.") from exc
         processados_no_burst += 1
 
         while _pause_event.is_set() and not python_stop_event.is_set():
-            time.sleep(0.5)
+            time.sleep(0.25)
+
+        if not python_stop_event.is_set() and ctx is not None and not _contexto_vivo(ctx):
+            raise NavegadorFechadoError("Navegador fechado durante a pausa.")
 
         if processados_no_burst >= proximo_descanso:
             duracao = random.uniform(DESCANSO_MIN, DESCANSO_MAX)
-            _status_queue.put({"type": "log", "msg": f"Micro-pausa {duracao:.0f}s"})
+            _status_queue.put({"type": "log", "nivel": "INFO", "msg": f"Micro-pausa {duracao:.0f}s"})
             logger.info(f"Micro-pausa {duracao:.0f}s")
             time.sleep(1.0)
             processados_no_burst = 0
@@ -2657,126 +2984,220 @@ def processar_clientes(page, df: pd.DataFrame) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 # MAIN GUI
 # ---------------------------------------------------------------------------
-def main_gui():
-    print(">>> bot versao SALARIO-FILL-v16 (clique Sim robusto: role+JS shadow) <<<")
-    logger.info("bot versao SALARIO-FILL-v16")
-    df = carregar_dados()
+def main_gui(modo: str = "continuar"):
+    print(">>> bot versao ARQUEIRO-v2 (auditoria financeira, sessao segura e telemetria) <<<")
+    logger.info(f"bot versao ARQUEIRO-v2 | modo={modo}")
+    df, metricas0 = carregar_e_reconstruir_dados(salvar=False)
+    estado0 = carregar_estado_execucao()
+    restante0 = _contar_pendentes_execucao(df, modo)
+    telemetria0 = _montar_telemetria(estado0, metricas0, restante0)
 
     sim0    = int((df["Tem_Emprestimo"] == "Sim").sum())
     nao0    = int((df["Tem_Emprestimo"] == "Não").sum())
+    pend0   = int((df["Tem_Emprestimo"] == "Pendente").sum())
     erros0  = int(df["Tem_Emprestimo"].isin(["Erro", "CPF Inválido"]).sum())
-    feitos0 = sim0 + nao0 + erros0
+    feitos0 = metricas0["processados"]
 
     _status_queue.put({
-        "type": "init_stats", "total": len(df), "feitos": feitos0,
-        "sim": sim0, "nao": nao0, "erros": erros0,
+        "type": "init_stats",
+        "total": len(df),
+        "feitos": feitos0,
+        "sim": sim0,
+        "nao": nao0,
+        "pendentes": pend0,
+        "erros": erros0,
+        "metricas": metricas0,
+        "telemetria": telemetria0,
     })
-    _status_queue.put({"type": "log", "msg": f"Abrindo {os.path.basename(BRAVE_EXE)}..."})
 
-    with sync_playwright() as pw:
-        ctx = pw.chromium.launch_persistent_context(
-            user_data_dir=PERFIL_DIR,
-            executable_path=BRAVE_EXE,
-            headless=False,
-            ignore_default_args=["--enable-automation"],
-            args=["--no-first-run", "--lang=pt-BR",
-                  "--disable-blink-features=AutomationControlled"],
-            viewport={"width": 1280, "height": 800},
-            locale="pt-BR",
+    if restante0 == 0:
+        msg_vazio = (
+            "Nenhum cliente pendente ou com erro para reprocessar."
+            if modo == "reprocessar_falhas"
+            else "Todos os clientes da lista já foram processados."
         )
+        _status_queue.put({"type": "log", "nivel": "INFO", "msg": msg_vazio})
+        _status_queue.put({
+            "type": "stopped",
+            "metricas": metricas0,
+            "telemetria": telemetria0,
+            "motivo": "concluido",
+        })
+        return
+
+    tentativas_navegador = 0
+    motivo_parada = "concluido"
+
+    while not python_stop_event.is_set():
+        tentativas_navegador += 1
+        _status_queue.put({
+            "type": "log",
+            "nivel": "INFO",
+            "msg": f"Abrindo {os.path.basename(BRAVE_EXE)} (sessão {tentativas_navegador})...",
+        })
+
+        ctx = None
         portal_502 = False
+        reabrir_por_queda = False
 
-        def _observar_resposta(resposta):
-            nonlocal portal_502
-            if _erro_502_do_portal(resposta):
-                portal_502 = True
-                python_stop_event.set()
-
-        ctx.on("response", _observar_resposta)
         try:
-            ctx.grant_permissions(["geolocation"],
-                                   origin="https://www.parceirosantander.com.br")
-        except Exception as e:
-            logger.warning(f"Falha ao conceder geolocation: {e}")
-        ctx.add_init_script(STEALTH_JS)
-        ctx.on("page", lambda p: _aplicar_stealth(p))
+            with sync_playwright() as pw:
+                ctx = pw.chromium.launch_persistent_context(
+                    user_data_dir=PERFIL_DIR,
+                    executable_path=BRAVE_EXE,
+                    headless=False,
+                    ignore_default_args=["--enable-automation"],
+                    args=["--no-first-run", "--lang=pt-BR",
+                          "--disable-blink-features=AutomationControlled"],
+                    viewport={"width": 1280, "height": 800},
+                    locale="pt-BR",
+                )
+                abas_abertas: dict[int, float] = {}
 
-        def _auto_fechar_aba(nova_aba):
-            _aplicar_stealth(nova_aba)
+                def _observar_resposta(resposta):
+                    nonlocal portal_502
+                    if _erro_502_do_portal(resposta):
+                        portal_502 = True
+                        python_stop_event.set()
 
-            def _checar():
-                # Espera a aba PARAR de ser about:blank antes de julgar. Com
-                # um sleep único de 1,5s, uma aba legítima que ainda estava
-                # navegando era fechada — inclusive a do código.
-                for _ in range(16):          # até ~8s
-                    time.sleep(0.5)
-                    if _aguardando_otp.is_set():
-                        return
+                def _on_page(nova_aba):
+                    _aplicar_stealth(nova_aba)
+                    abas_abertas[id(nova_aba)] = time.time()
+
+                ctx.on("response", _observar_resposta)
+                try:
+                    ctx.grant_permissions(["geolocation"],
+                                          origin="https://www.parceirosantander.com.br")
+                except Exception as e:
+                    logger.warning(f"Falha ao conceder geolocation: {e}")
+                ctx.add_init_script(STEALTH_JS)
+                ctx.on("page", _on_page)
+
+                page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                _aplicar_stealth(page)
+
+                try:
+                    page.goto(URL_LANDING, wait_until="domcontentloaded", timeout=15_000)
+                except Exception:
+                    pass
+
+                if not python_stop_event.is_set():
+                    _status_queue.put({"type": "aguardando_login"})
+                    tentar_login_automatico(page)
+
+                while not python_stop_event.is_set():
+                    if not _contexto_vivo(ctx):
+                        raise NavegadorFechadoError("Navegador fechado antes de concluir o login.")
+                    found = _encontrar_pagina_formulario(ctx)
+                    if found is not None:
+                        page = found
+                        break
+                    _fechar_abas_extras(ctx, page, abas_abertas)
+                    time.sleep(2)
+
+                try:
+                    ctx.remove_listener("response", _observar_resposta)
+                except Exception:
+                    pass
+
+                if portal_502:
+                    motivo_parada = "portal_502"
                     try:
-                        if nova_aba.is_closed():
-                            return
-                        url = (nova_aba.url or "").lower()
+                        ctx.close()
                     except Exception:
-                        return
-                    if url and url != "about:blank":
-                        if _aba_protegida(url, _aguardando_otp.is_set()):
-                            return
-                        try:
-                            nova_aba.close()
-                        except Exception as e:
-                            logger.debug(f"nao consegui fechar aba nova: {e}")
-                        return
+                        pass
+                    _status_queue.put({"type": "portal_502"})
+                    return
 
-            threading.Thread(target=_checar, daemon=True).start()
+                if python_stop_event.is_set():
+                    motivo_parada = "interrompido"
+                    break
 
-        ctx.on("page", _auto_fechar_aba)
-
-        page = ctx.pages[0] if ctx.pages else ctx.new_page()
-        _aplicar_stealth(page)
-
-        try:
-            page.goto(URL_LANDING, wait_until="domcontentloaded", timeout=15_000)
-        except Exception:
-            pass
-
-        if not python_stop_event.is_set():
-            _status_queue.put({"type": "aguardando_login"})
-            tentar_login_automatico(page)
-
-        while not python_stop_event.is_set():
-            found = _encontrar_pagina_formulario(ctx)
-            if found is not None:
-                page = found
+                _status_queue.put({"type": "rodando"})
+                df = processar_clientes(page, df, modo=modo)
+                motivo_parada = "interrompido" if python_stop_event.is_set() else "concluido"
                 break
-            time.sleep(2)
 
-        ctx.remove_listener("response", _observar_resposta)
-        if portal_502:
-            try:
-                ctx.close()
-            finally:
-                _status_queue.put({"type": "portal_502"})
-            return
-        if python_stop_event.is_set():
-            return
+        except NavegadorFechadoError as exc:
+            logger.warning(f"Sessão do navegador encerrada inesperadamente: {exc}")
+            if python_stop_event.is_set():
+                motivo_parada = "interrompido"
+                break
+            if tentativas_navegador <= MAX_RECONEXOES_NAVEGADOR:
+                reabrir_por_queda = True
+                _status_queue.put({
+                    "type": "log",
+                    "nivel": "AVISO",
+                    "msg": (f"Navegador fechado inesperadamente ({exc}). "
+                            f"Tentando recuperar sessão ({tentativas_navegador}/{MAX_RECONEXOES_NAVEGADOR})..."),
+                })
+                time.sleep(2.0)
+            else:
+                motivo_parada = "navegador_fechado"
+                _status_queue.put({
+                    "type": "log",
+                    "nivel": "ERRO",
+                    "msg": "Navegador fechado repetidamente. Progresso salvo até o último cliente concluído.",
+                })
+                break
 
-        _status_queue.put({"type": "rodando"})
-        try:
-            df = processar_clientes(page, df)
         except Exception as _exc:
-            logger.error(f"Erro crítico no loop principal: {_exc}", exc_info=True)
-            print(f"[ERRO CRÍTICO] {_exc}")
-            _status_queue.put({"type": "log", "msg": f"Erro crítico: {_exc}"})
+            if _erro_navegador_fechado(_exc) and not python_stop_event.is_set():
+                logger.warning(f"Erro de navegador fechado no ciclo principal: {_exc}")
+                if tentativas_navegador <= MAX_RECONEXOES_NAVEGADOR:
+                    reabrir_por_queda = True
+                    _status_queue.put({
+                        "type": "log",
+                        "nivel": "AVISO",
+                        "msg": (f"Sessão do navegador perdida. "
+                                f"Reiniciando navegador ({tentativas_navegador}/{MAX_RECONEXOES_NAVEGADOR})..."),
+                    })
+                    time.sleep(2.0)
+                else:
+                    motivo_parada = "navegador_fechado"
+                    _status_queue.put({
+                        "type": "log",
+                        "nivel": "ERRO",
+                        "msg": f"Falha persistente de sessão do navegador: {_exc}",
+                    })
+                    break
+            else:
+                motivo_parada = "erro"
+                logger.error(f"Erro crítico no loop principal: {_exc}", exc_info=True)
+                print(f"[ERRO CRÍTICO] {_exc}")
+                _status_queue.put({"type": "log", "nivel": "ERRO", "msg": f"Erro crítico: {_exc}"})
+                break
+        finally:
+            if ctx is not None:
+                try:
+                    ctx.close()
+                except Exception:
+                    pass
 
-        sim   = int((df["Tem_Emprestimo"] == "Sim").sum())
-        nao   = int((df["Tem_Emprestimo"] == "Não").sum())
-        erros = int(df["Tem_Emprestimo"].isin(["Erro", "CPF Inválido"]).sum())
-        _status_queue.put({"type": "log", "msg": f"Concluído! Sim={sim} | Não={nao} | Erros={erros}"})
-        _status_queue.put({"type": "stopped"})
+        if not reabrir_por_queda:
+            break
 
-        # Mantém o Brave aberto — aguarda o usuário fechar pelo botão Parar
-        while not python_stop_event.is_set():
-            time.sleep(1)
+    metricas_finais = analise.calcular_metricas_lote(df)
+    estado_final = carregar_estado_execucao()
+    telemetria_final = _montar_telemetria(
+        estado_final, metricas_finais, _contar_pendentes_execucao(df, modo)
+    )
+    _status_queue.put({
+        "type": "log",
+        "nivel": "SUCESSO" if motivo_parada == "concluido" else "AVISO",
+        "msg": (
+            f"Finalizado ({motivo_parada}) · Processados {metricas_finais['processados']}/{metricas_finais['total']} · "
+            f"Oportunidades {metricas_finais['com_oportunidade']} "
+            f"(120x: {metricas_finais['oportunidade_120x']} | 144x: {metricas_finais['oportunidade_144x']}) · "
+            f"Erros: {metricas_finais['erros']}"
+        ),
+    })
+    _status_queue.put({
+        "type": "stopped",
+        "metricas": metricas_finais,
+        "telemetria": telemetria_final,
+        "motivo": motivo_parada,
+    })
 
 
 # ---------------------------------------------------------------------------

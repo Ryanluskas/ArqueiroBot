@@ -1,0 +1,28 @@
+{
+  "brand": "ArqueiroBot",
+  "tagline": "SIMULAÇÃO E LIBERAÇÃO",
+  "ecosystem": "RavenBot",
+  "colors": {
+    "primary": "#10B981",
+    "primaryLight": "#34D399",
+    "primaryDark": "#047857",
+    "primaryAccessibleLightBg": "#059669",
+    "bgObsidian": "#0B0B0F",
+    "bgShield": "#101014",
+    "bgSurface": "#1A1A24",
+    "borderSubtle": "#272733",
+    "silverBright": "#FFFFFF",
+    "silverText": "#E4E4E7",
+    "silverMid": "#A1A1AA",
+    "silverSteel": "#52525B"
+  },
+  "typography": {
+    "display": "Segoe UI Bold (outlined to SVG paths)",
+    "subtitle": "Segoe UI Regular (outlined to SVG paths)"
+  },
+  "minimumSizesPx": {
+    "symbolShield": 40,
+    "symbolSimple": 16,
+    "horizontalLockupWidth": 180
+  }
+}
