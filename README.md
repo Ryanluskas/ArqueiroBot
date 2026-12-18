@@ -1,36 +1,44 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/arqueiro-logo-horizontal.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/brand/arqueiro-logo-horizontal-light.svg">
-    <img alt="ArqueiroBot — Simulação e Liberação" src="assets/brand/arqueiro-logo-horizontal.svg" width="520">
-  </picture>
-</p>
-
 # ArqueiroBot
 
-Automação (RPA) para **simulação de crédito consignado** no portal do parceiro Santander.
+Automação em Python para simular **crédito consignado em lote** no portal do
+parceiro Santander. A interface desktop acompanha a execução e exporta os
+resultados em planilha.
 
-Lê uma base de clientes em planilha, executa a simulação para cada um e organiza os
-resultados, com interface gráfica para acompanhar a execução.
+![Capa do ArqueiroBot](.github/cover.png)
 
-## Stack
-- Python 3
-- [Playwright](https://playwright.dev/python/) — automação do navegador
-- pandas + openpyxl — leitura/escrita de planilhas
-- GUI em `gui.py`
+[Instalação](#instalação) · [Configuração](#configuração) · [Refinanciamento](#simulações-de-refinanciamento)
+
+## Fluxo de trabalho
+
+1. Carregue a planilha na interface.
+2. Inicie o lote e acompanhe o andamento de cada simulação.
+3. Consulte os resultados nos arquivos Excel e CSV exportados.
+
+**Stack** — Python 3, Playwright, pandas e openpyxl. A interface desktop fica em [`gui.py`](gui.py).
 
 ## Instalação
+
+No Windows, execute `instalar.bat`. Para instalar pelo terminal, use:
+
 ```bash
 pip install -r requirements.txt
 playwright install
 ```
-Ou use o `instalar.bat` no Windows.
+
+## Configuração
+As credenciais do portal ficam em `credenciais.ini` (**não versionado**, protegido pelo `.gitignore`).
+As bases de clientes (`.xlsx`/`.csv`) também ficam fora do repositório por conterem dados pessoais.
+
+Consulte o [tutorial de configuração do Gmail](TUTORIAL-GMAIL.md) para o
+fluxo de código de confirmação.
 
 ## Uso
+
+No Windows, abra `iniciar.bat`. Pelo terminal, inicie a interface:
+
 ```bash
 python gui.py
 ```
-Ou rode direto pelo `iniciar.bat`.
 
 ## Simulações de refinanciamento
 
@@ -52,9 +60,5 @@ simulações da regra atual, a exportação `com_refinanciamento` usa somente as
 oportunidades confirmadas dessa regra. A coluna `Versao_Calculo` identifica os
 resultados novos.
 
-## Configuração
-As credenciais do portal ficam em `credenciais.ini` (**não versionado**, protegido pelo `.gitignore`).
-As bases de clientes (`.xlsx`/`.csv`) também ficam fora do repositório por conterem dados pessoais.
-
-## Identidade Visual
+## Identidade visual
 Os vetores oficiais (SVGs sem dependência de fonte), ícones `.ico`/`.png`, banner OpenGraph, tokens (`design-tokens.json`) e guia de uso estão em [`assets/brand/`](assets/brand/BRAND.md).
